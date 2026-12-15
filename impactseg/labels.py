@@ -48,7 +48,7 @@ FINE_LABELS: dict[int, str] = {
     120: "eyeball_posterior_segment_right", 121: "submandibular_gland_left",
     122: "submandibular_gland_right", 123: "thyroid", 124: "glottis", 125: "supraglottis",
     126: "lips", 127: "optic_chiasm", 128: "optic_nerve_left", 129: "optic_nerve_right",
-    130: "parotid_gland_left", 131: "parotid_gland_right",
+    130: "parotid_gland_left", 131: "parotid_gland_right", 132: "lung_tumor",
 }
 
 MAP_559_LABELS: dict[int, str] = {

@@ -77,9 +77,10 @@ class _ArgmaxConfidence(torch.nn.Module):
     """Pack argmax labels and 8-bit confidence into two channels."""
 
     def forward(self, probabilities: torch.Tensor) -> torch.Tensor:
-        if probabilities.shape[1] == FINE_NETWORK_OUTPUTS:  # fine map: classes not provided by the released models
+        available_unpredicted = [label for label in NOT_PREDICTED_FINE_IDS if label < probabilities.shape[1]]
+        if available_unpredicted:
             probabilities = probabilities.clone()
-            probabilities[:, list(NOT_PREDICTED_FINE_IDS)] = 0
+            probabilities[:, available_unpredicted] = 0
         confidence, labels = torch.max(probabilities, dim=1, keepdim=True)
         labels = labels.to(torch.uint8)
         confidence_u8 = torch.round(confidence * 255.0).to(torch.uint8)
@@ -109,7 +110,7 @@ class ImpactSegResidualEncoderUNet(network.Network):
         kernel_sizes: int | list[Any] = 3,
         n_blocks_per_stage: int | list[int] = [1, 3, 4, 6, 6, 6],
         n_conv_per_stage_decoder: int | list[int] = [1, 1, 1, 1, 1],
-        num_classes: int = 132,
+        num_classes: int = FINE_NETWORK_OUTPUTS,
         conv_bias: bool = True,
         negative_slope: float = 1e-2,
         norm_mode: str = "BATCH",
