@@ -2,10 +2,10 @@
   "schema": "impactseg-labels/v1",
   "convention_id": "impactseg_ct_formalism_v3",
   "authoritative_source": "impactseg/labels.py",
-  "source_sha256": "a5f6e4e3cc461375ba61a92efee9db7054681b2882659660d4f18afa566a1cf6",
+  "source_sha256": "933a4df329fa78d4e75f148c5159e61ba1fc4b0e2cf6666e2ba74fed4e0d9436",
   "fine_map": {
-    "foreground_classes": 131,
-    "network_outputs_including_background": 132,
+    "foreground_classes": 132,
+    "network_outputs_including_background": 133,
     "labels": {
       "0": "background",
       "1": "spleen",
@@ -138,7 +138,8 @@
       "128": "optic_nerve_left",
       "129": "optic_nerve_right",
       "130": "parotid_gland_left",
-      "131": "parotid_gland_right"
+      "131": "parotid_gland_right",
+      "132": "lung_tumor"
     },
     "not_output_by_the_models": {
       "115": "cochlea_left",
@@ -147,7 +148,7 @@
       "128": "optic_nerve_left",
       "129": "optic_nerve_right"
     },
-    "structures_output_by_the_models": 126
+    "structures_output_by_the_models": 127
   },
   "coarse_map": {
     "foreground_classes": 11,
