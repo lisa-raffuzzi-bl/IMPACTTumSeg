@@ -63,14 +63,14 @@ def chains(destination: Path) -> dict[str, dict[str, list[object]]]:
             "image": [
                 Standardize(lazy=False, mean=None, std=None, mask=None, inverse=False),
                 TensorCast(dtype="float32", inverse=False),
-                Resample(spacing=[1.5, 1.5, 2.0], align="extent", inverse=False),
+                Resample(spacing=[1.5, 1.5, 2.0], align="extent", interpolation="linear", inverse=False),
                 Write(dataset=output, group="image"),
             ]
         },
         "mask_fine": {
             "mask_fine": [
                 TensorCast(dtype="uint8", inverse=False),
-                Resample(spacing=[1.5, 1.5, 2.0], align="extent", inverse=False),
+                Resample(spacing=[1.5, 1.5, 2.0], align="extent", interpolation="nearest", inverse=False),
                 Write(dataset=output, group="mask_fine"),
             ]
         },
@@ -151,8 +151,15 @@ def main() -> None:
         "modalities": args.modalities,
         "selected_unique_cases": sum(len(names) for names in by_modality.values()),
         "cases_by_modality": {modality: len(names) for modality, names in sorted(by_modality.items())},
-        "image_chain": ["Standardize", "TensorCast(float32)", "Resample(1.5,1.5,2.0,align=extent)"],
-        "mask_chain": ["TensorCast(uint8)", "Resample(1.5,1.5,2.0,align=extent)"],
+        "image_chain": [
+            "Standardize",
+            "TensorCast(float32)",
+            "Resample(1.5,1.5,2.0,align=extent,interpolation=linear)",
+        ],
+        "mask_chain": [
+            "TensorCast(uint8)",
+            "Resample(1.5,1.5,2.0,align=extent,interpolation=nearest)",
+        ],
         "konfai_runs": [],
     }
     print(json.dumps(report, indent=2), flush=True)
