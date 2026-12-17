@@ -6,6 +6,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from impactseg import konfai_train
 from impactseg.checkpoint import CHECKPOINT_PREFIX, load_released_tumor_checkpoint
 from impactseg.models import ImpactSegResidualEncoderUNet
 
@@ -70,3 +71,52 @@ def test_partial_checkpoint_rejects_unexpected_tensor(tmp_path: Path) -> None:
     save_file(tensors, checkpoint)
     with pytest.raises(RuntimeError, match="Checkpoint/model mismatch"):
         load_released_tumor_checkpoint(_model(133), checkpoint)
+
+
+def test_tumor_optimizer_groups_split_heads(tmp_path: Path) -> None:
+    model = _model(133)
+    model.trunk_lr = 1e-3
+    model.head_lr = 1e-2
+    model.optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    model.schedulers = {}
+    konfai_train.configure_optimizer_groups(model)
+    assert len(model.optimizer.param_groups) == 2
+    assert [group["lr"] for group in model.optimizer.param_groups] == [1e-3, 1e-2]
+    head_ids = {
+        id(parameter)
+        for name, parameter in model.named_parameters()
+        if name.startswith("Logits_")
+    }
+    assert {id(parameter) for parameter in model.optimizer.param_groups[1]["params"]} == head_ids
+
+
+def test_training_load_hook_initializes_from_released_checkpoint(tmp_path: Path) -> None:
+    checkpoint = _released_checkpoint(tmp_path)
+    konfai_train._install_tumor_initialization()
+    model = _model(133)
+    model.init_checkpoint = checkpoint
+    model.optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+    model.load({})
+    assert model.Logits_4.bias[132].item() == -3.0
+    assert model.optimizer.state == {}
+
+
+def test_grouped_scheduler_preserves_lr_ratio() -> None:
+    a = torch.nn.Parameter(torch.ones(1))
+    b = torch.nn.Parameter(torch.ones(1))
+    optimizer = torch.optim.SGD([{"params": [a], "lr": 1e-3}, {"params": [b], "lr": 1e-2}], lr=1e-3)
+    from konfai.metric.schedulers import PolyLRScheduler
+
+    scheduler = PolyLRScheduler(optimizer, initial_lr=1e-3, max_steps=10)
+    model = type("GroupedModel", (), {
+        "optimizer": optimizer,
+        "trunk_lr": 1e-3,
+        "head_lr": 1e-2,
+        "schedulers": {scheduler: 0},
+        "named_parameters": lambda self: iter([("Trunk.weight", a), ("Logits_4.weight", b)]),
+    })()
+    konfai_train.configure_optimizer_groups(model)
+    scheduler.step(current_step=5)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-3 * 0.5**0.9)
+    assert optimizer.param_groups[1]["lr"] == pytest.approx(1e-2 * 0.5**0.9)
+    assert optimizer.param_groups[1]["lr"] / optimizer.param_groups[0]["lr"] == pytest.approx(10.0)

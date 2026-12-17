@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from pathlib import Path
 from konfai.data.patching import ModelPatch
 from konfai.network import blocks, network
 from konfai.utils.config import config
@@ -117,6 +118,9 @@ class ImpactSegResidualEncoderUNet(network.Network):
         deep_supervision_outputs: int = 3,
         confidence_threshold: float | None = None,
         emit_confidence: bool = False,
+        init_checkpoint: str | None = None,
+        trunk_lr: float | None = None,
+        head_lr: float | None = None,
     ) -> None:
         _validate_topology("ImpactSegResidualEncoderUNet", dim, n_stages, features_per_stage, strides)
         if norm_mode not in blocks.NormMode.__members__:
@@ -127,6 +131,12 @@ class ImpactSegResidualEncoderUNet(network.Network):
             raise ValueError("confidence_threshold must be in [0, 1]")
         if confidence_threshold is not None and emit_confidence:
             raise ValueError("confidence_threshold and emit_confidence are mutually exclusive")
+        if init_checkpoint is not None and not str(init_checkpoint).strip():
+            raise ValueError("init_checkpoint must not be blank")
+        if trunk_lr is not None and trunk_lr < 0.0:
+            raise ValueError("trunk_lr must be non-negative")
+        if head_lr is not None and head_lr <= 0.0:
+            raise ValueError("head_lr must be positive")
 
         kernel_list = _as_kernel_list(kernel_sizes, n_stages)
         encoder_blocks = _as_stage_list(n_blocks_per_stage, n_stages, "n_blocks_per_stage")
@@ -140,6 +150,9 @@ class ImpactSegResidualEncoderUNet(network.Network):
             nb_batch_per_step=nb_batch_per_step,
             dim=dim,
         )
+        self.init_checkpoint = Path(init_checkpoint).expanduser() if init_checkpoint else None
+        self.trunk_lr = float(trunk_lr) if trunk_lr is not None else None
+        self.head_lr = float(head_lr) if head_lr is not None else None
 
         self.add_module(
             "Stem",

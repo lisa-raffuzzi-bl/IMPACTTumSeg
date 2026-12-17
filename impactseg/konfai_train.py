@@ -6,10 +6,13 @@ import itertools
 import math
 import os
 import runpy
+from types import MethodType
 
 from impactseg.sampling import ForegroundSamplingDataTrain
 from impactseg.streaming import install_extend_slice_region_streaming_fix
 from impactseg.checkpoint_retention import install_checkpoint_retention
+from impactseg.checkpoint import load_released_tumor_checkpoint
+from impactseg.models import ImpactSegResidualEncoderUNet
 
 
 class _IterationLimitedLoader:
@@ -81,6 +84,106 @@ def _install_iteration_limit(trainer) -> None:
     trainer._Trainer._impactseg_iteration_limit = True
 
 
+def _install_tumor_initialization() -> None:
+    """Load released weights after KonfAI's fresh model initialization."""
+
+    if getattr(ImpactSegResidualEncoderUNet, "_impactseg_tumor_initialization", False):
+        return
+    original_load = ImpactSegResidualEncoderUNet.load
+
+    def load(self, state_dict, init=True, ema=False, override_lr=None):
+        result = original_load(
+            self,
+            state_dict,
+            init=init,
+            ema=ema,
+            override_lr=override_lr,
+        )
+        if not ema and not state_dict and self.init_checkpoint is not None:
+            report = load_released_tumor_checkpoint(self, self.init_checkpoint)
+            print(
+                f"[IMPACTSeg] initialized {self.init_checkpoint}: "
+                f"loaded={len(report['loaded'])}, expanded={len(report['expanded'])}, "
+                f"missing={len(report['missing'])}, unexpected={len(report['unexpected'])}"
+            )
+        return result
+
+    ImpactSegResidualEncoderUNet.load = load
+    ImpactSegResidualEncoderUNet._impactseg_tumor_initialization = True
+
+
+def configure_optimizer_groups(model) -> bool:
+    """Rebuild a model optimizer with trunk/head parameter groups."""
+
+    if model.optimizer is None or model.trunk_lr is None and model.head_lr is None:
+        return False
+    trunk, head = [], []
+    for name, parameter in model.named_parameters():
+        (head if name.startswith("Logits_") else trunk).append(parameter)
+    if not head or not trunk:
+        raise RuntimeError("Unable to form non-empty IMPACT-Seg trunk/head optimizer groups")
+    original_group = model.optimizer.param_groups[0]
+    common = {
+        key: value
+        for key, value in original_group.items()
+        if key not in ("params", "lr", "initial_lr")
+    }
+    trunk_lr = model.trunk_lr if model.trunk_lr is not None else original_group["lr"]
+    head_lr = model.head_lr if model.head_lr is not None else original_group["lr"]
+    model.optimizer.param_groups = [
+        {"params": trunk, "lr": trunk_lr, "initial_lr": trunk_lr, **common},
+        {"params": head, "lr": head_lr, "initial_lr": head_lr, **common},
+    ]
+    for scheduler in model.schedulers:
+        if hasattr(scheduler, "base_lrs"):
+            scheduler.base_lrs = [trunk_lr, head_lr]
+        if hasattr(scheduler, "_last_lr"):
+            scheduler._last_lr = [trunk_lr, head_lr]
+        if hasattr(scheduler, "ctr") and hasattr(scheduler, "max_steps") and hasattr(scheduler, "exponent"):
+            def grouped_poly_step(scheduler_self, current_step=None):
+                if current_step is None:
+                    if scheduler_self.last_epoch != -1:
+                        current_step = scheduler_self.last_epoch
+                        scheduler_self.last_epoch += 1
+                    else:
+                        current_step = scheduler_self.ctr
+                        scheduler_self.ctr += 1
+                current_step = min(current_step, scheduler_self.max_steps)
+                factor = (1.0 - current_step / scheduler_self.max_steps) ** scheduler_self.exponent
+                for group, base_lr in zip(
+                    scheduler_self.optimizer.param_groups,
+                    scheduler_self.base_lrs,
+                    strict=True,
+                ):
+                    group["lr"] = base_lr * factor
+                scheduler_self._last_lr = [
+                    group["lr"] for group in scheduler_self.optimizer.param_groups
+                ]
+
+            scheduler.step = MethodType(grouped_poly_step, scheduler)
+    print(
+        f"[IMPACTSeg] optimizer groups: trunk_lr={trunk_lr}, "
+        f"head_lr={head_lr}, trunk_parameters={len(trunk)}, head_parameters={len(head)}"
+    )
+    return True
+
+
+def _install_optimizer_groups() -> None:
+    """Split the existing optimizer into trunk/head parameter groups."""
+
+    if getattr(ImpactSegResidualEncoderUNet, "_impactseg_optimizer_groups", False):
+        return
+    original_init = ImpactSegResidualEncoderUNet.init
+
+    def init(self, *args, **kwargs):
+        result = original_init(self, *args, **kwargs)
+        configure_optimizer_groups(self)
+        return result
+
+    ImpactSegResidualEncoderUNet.init = init
+    ImpactSegResidualEncoderUNet._impactseg_optimizer_groups = True
+
+
 def install() -> None:
     """Bind KonfAI's trainer annotation to the IMPACTSeg dataset before YAML resolution."""
 
@@ -89,6 +192,8 @@ def install() -> None:
     install_extend_slice_region_streaming_fix()
     trainer.DataTrain = ForegroundSamplingDataTrain
     trainer.Trainer.__init__.__annotations__["dataset"] = ForegroundSamplingDataTrain
+    _install_tumor_initialization()
+    _install_optimizer_groups()
     _install_iteration_limit(trainer)
     install_checkpoint_retention(trainer)
 

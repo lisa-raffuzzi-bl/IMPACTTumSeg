@@ -30,18 +30,22 @@ def main() -> None:
     parser.add_argument('--train-name', type=str, default=None)
     parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--memory-budget', type=str, default=None)
+    parser.add_argument('--init-checkpoint', type=Path, default=None)
     args = parser.parse_args()
     dataset_root = args.dataset_root or (Path(os.environ['IMPACTSEG_DATASET_ROOT']) if 'IMPACTSEG_DATASET_ROOT' in os.environ else None)
     if dataset_root is None:
         raise SystemExit('Define --dataset-root or IMPACTSEG_DATASET_ROOT.')
     splits_root = args.splits_root or Path(os.environ.get('IMPACTSEG_SPLITS_ROOT', ROOT/'splits'))
     values = dict(os.environ)
+    network_outputs = 133 if Path(args.template).name == 'train_3d_tumor.yml' else 132
     values.update({
         'IMPACTSEG_DATASET_ROOT': str(dataset_root.resolve()),
         'IMPACTSEG_SPLITS_ROOT': str(splits_root.resolve()),
-        'IMPACTSEG_FINE_NETWORK_OUTPUTS': str(FINE_NETWORK_OUTPUTS),
+        'IMPACTSEG_FINE_NETWORK_OUTPUTS': str(network_outputs),
         'IMPACTSEG_559_NETWORK_OUTPUTS': str(MAP_559_NETWORK_OUTPUTS),
     })
+    if args.init_checkpoint is not None:
+        values['IMPACTSEG_INIT_CHECKPOINT'] = str(args.init_checkpoint.expanduser().resolve())
     raw = args.template.read_text()
     missing: set[str] = set()
     def replace(match: re.Match[str]) -> str:
@@ -54,7 +58,7 @@ def main() -> None:
     if missing:
         raise SystemExit(f'Unresolved configuration token(s): {sorted(missing)}')
     if any((args.split_name, args.dataset_format, args.modalities, args.train_name,
-            args.epochs is not None, args.memory_budget is not None)):
+            args.epochs is not None, args.memory_budget is not None, args.init_checkpoint is not None)):
         yaml = YAML()
         document = yaml.load(rendered)
         trainer = document['Trainer']
@@ -78,6 +82,11 @@ def main() -> None:
             trainer['epochs'] = args.epochs
         if args.memory_budget is not None:
             dataset['memory_budget'] = args.memory_budget
+        if args.init_checkpoint is not None:
+            checkpoint = args.init_checkpoint.expanduser().resolve()
+            if not checkpoint.is_file():
+                raise SystemExit(f'Checkpoint not found: {checkpoint}')
+            trainer['Model']['ImpactSegResidualEncoderUNet']['init_checkpoint'] = str(checkpoint)
         output = io.StringIO()
         yaml.dump(document, output)
         rendered = output.getvalue()

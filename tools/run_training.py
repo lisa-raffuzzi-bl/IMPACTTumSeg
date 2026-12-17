@@ -25,6 +25,7 @@ def main() -> None:
     parser.add_argument('--max-iterations', type=int, default=None)
     parser.add_argument('--memory-budget', type=str, default=None)
     parser.add_argument('--run-root', type=Path, required=True)
+    parser.add_argument('--init-checkpoint', type=Path, default=None)
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument(
         '--resume-checkpoint',
@@ -40,8 +41,13 @@ def main() -> None:
     run_root = args.run_root.resolve()
     config = args.config.resolve()
     resume_checkpoint = args.resume_checkpoint.resolve() if args.resume_checkpoint is not None else None
+    init_checkpoint = args.init_checkpoint.resolve() if args.init_checkpoint is not None else None
     if resume_checkpoint is not None and not resume_checkpoint.is_file():
         raise SystemExit(f'Checkpoint not found: {resume_checkpoint}')
+    if init_checkpoint is not None and not init_checkpoint.is_file():
+        raise SystemExit(f'Checkpoint not found: {init_checkpoint}')
+    if init_checkpoint is not None and resume_checkpoint is not None:
+        raise SystemExit('--init-checkpoint and --resume-checkpoint are mutually exclusive.')
     split_dir = splits_root/args.split_name
     if not args.skip_split_check:
         subprocess.run([sys.executable, str(ROOT/'tools'/'validate_splits.py'), '--split-dir', str(split_dir)], check=True)
@@ -61,6 +67,8 @@ def main() -> None:
         resolve_command.extend(['--epochs', str(args.epochs)])
     if args.memory_budget is not None:
         resolve_command.extend(['--memory-budget', args.memory_budget])
+    if init_checkpoint is not None:
+        resolve_command.extend(['--init-checkpoint', str(init_checkpoint)])
     subprocess.run(resolve_command, check=True)
     env = dict(os.environ)
     env['PYTHONPATH'] = str(ROOT) + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
@@ -68,6 +76,9 @@ def main() -> None:
         if args.max_iterations <= 0:
             raise SystemExit('--max-iterations must be strictly positive.')
         env['IMPACTSEG_MAX_ITERATIONS'] = str(args.max_iterations)
+    elif config.name == 'train_3d_tumor.yml':
+        env['IMPACTSEG_MAX_ITERATIONS'] = '50000'
+        args.max_iterations = 50000
     (run_root/'launch_settings.json').write_text(json.dumps({
         'config_template': str(config),
         'resolved_config': str(resolved),
@@ -81,6 +92,7 @@ def main() -> None:
         'memory_budget': args.memory_budget,
         'gpu': args.gpu,
         'resume_checkpoint': str(resume_checkpoint) if resume_checkpoint is not None else None,
+        'init_checkpoint': str(init_checkpoint) if init_checkpoint is not None else None,
         'init_only': args.init_only,
     }, indent=2) + '\n')
     workflow = 'RESUME' if resume_checkpoint is not None else 'TRAIN'
