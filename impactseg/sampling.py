@@ -31,14 +31,20 @@ class ForegroundSampling:
         enabled: bool = True,
         foreground_probability: float = 0.70,
         mask_group: str = "mask_fine",
+        tumor_label: int = 132,
+        tumor_probability: float = 0.50,
     ) -> None:
         if not 0.0 <= foreground_probability <= 1.0:
             raise ValueError("foreground_probability must be in [0, 1].")
         if not mask_group:
             raise ValueError("mask_group must name the segmentation target group.")
+        if not 0.0 <= tumor_probability <= 1.0:
+            raise ValueError("tumor_probability must be in [0, 1].")
         self.enabled = bool(enabled)
         self.foreground_probability = float(foreground_probability)
         self.mask_group = str(mask_group)
+        self.tumor_label = int(tumor_label)
+        self.tumor_probability = float(tumor_probability)
 
 
 @config("banked_streaming")
@@ -98,11 +104,22 @@ class ForegroundUniformSampler(Sampler[int]):
         foreground_indices: list[int],
         foreground_probability: float,
         read_order,
+        tumor_indices: list[int] | None = None,
+        tumor_probability: float = 0.0,
     ) -> None:
         self.mapping = mapping
         self.foreground_indices = torch.as_tensor(foreground_indices, dtype=torch.int64)
         self.foreground_probability = float(foreground_probability)
         self.read_order = read_order
+        self.tumor_probability = float(tumor_probability)
+        self.tumor_by_case: dict[int, list[int]] = defaultdict(list)
+        self.last_foreground_count = 0
+        self.last_tumor_count = 0
+        tumor_set = set(tumor_indices or [])
+        for mapping_index in self.foreground_indices.tolist():
+            if int(mapping_index) in tumor_set:
+                case_index = int(mapping[int(mapping_index)][0])
+                self.tumor_by_case[case_index].append(int(mapping_index))
 
     def __iter__(self) -> Iterator[int]:
         total = len(self.mapping)
@@ -110,11 +127,27 @@ class ForegroundUniformSampler(Sampler[int]):
             return iter(())
         generator = torch.Generator().manual_seed(int(torch.randint(0, 2**31 - 1, (1,)).item()))
         foreground_draws = int(round(total * self.foreground_probability)) if len(self.foreground_indices) else 0
+        self.last_foreground_count = foreground_draws
+        self.last_tumor_count = 0
         uniform_draws = total - foreground_draws
         pieces: list[torch.Tensor] = []
         if foreground_draws:
-            selected = torch.randint(len(self.foreground_indices), (foreground_draws,), generator=generator)
-            pieces.append(self.foreground_indices[selected])
+            selected = self.foreground_indices[
+                torch.randint(len(self.foreground_indices), (foreground_draws,), generator=generator)
+            ].tolist()
+            draws = []
+            for mapping_index in selected:
+                case_index = int(self.mapping[mapping_index][0])
+                candidates = self.tumor_by_case.get(case_index)
+                if candidates and torch.rand((), generator=generator).item() < self.tumor_probability:
+                    selected_index = candidates[
+                        int(torch.randint(len(candidates), (1,), generator=generator).item())
+                    ]
+                    self.last_tumor_count += 1
+                else:
+                    selected_index = mapping_index
+                draws.append(selected_index)
+            pieces.append(torch.tensor(draws, dtype=torch.int64))
         if uniform_draws:
             pieces.append(torch.randint(total, (uniform_draws,), generator=generator))
         order = torch.cat(pieces) if pieces else torch.empty(0, dtype=torch.int64)
@@ -146,6 +179,8 @@ class PatientBankForegroundBatchSampler(Sampler[list[int]]):
         preload_next_bank: bool,
         seed: int,
         preload_workers: int = 1,
+        tumor_indices: list[int] | None = None,
+        tumor_probability: float = 0.0,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be strictly positive.")
@@ -163,6 +198,12 @@ class PatientBankForegroundBatchSampler(Sampler[list[int]]):
         self.preload_workers = int(preload_workers)
         self.seed = int(seed)
         self.epoch = 0
+        self.tumor_probability = float(tumor_probability)
+        self.tumor_by_case: dict[int, list[int]] = defaultdict(list)
+        tumor_set = set(tumor_indices or [])
+        for mapping_index, (case_index, _, _) in enumerate(self.mapping):
+            if mapping_index in tumor_set:
+                self.tumor_by_case[int(case_index)].append(mapping_index)
         self.case_to_mapping_indices: dict[int, list[int]] = defaultdict(list)
         for mapping_index, (case_index, _, _) in enumerate(self.mapping):
             self.case_to_mapping_indices[int(case_index)].append(mapping_index)
@@ -182,7 +223,15 @@ class PatientBankForegroundBatchSampler(Sampler[list[int]]):
             return order
         foreground_draws = round(total * self.foreground_probability)
         uniform_draws = total - foreground_draws
-        order = rng.choices(self.foreground_indices, k=foreground_draws)
+        order = []
+        for base_index in rng.choices(self.foreground_indices, k=foreground_draws):
+            case_index = int(self.mapping[base_index][0])
+            candidates = self.tumor_by_case.get(case_index)
+            order.append(
+                rng.choice(candidates)
+                if candidates and rng.random() < self.tumor_probability
+                else base_index
+            )
         order.extend(rng.randrange(total) for _ in range(uniform_draws))
         rng.shuffle(order)
         return order
@@ -525,8 +574,13 @@ def _banked_loader(train_loader: DataLoader, batch_sampler: Sampler[list[int]]) 
     return DataLoader(**kwargs)
 
 
-def _foreground_patch_indices(dataset: DatasetIter, mask_group: str, keep_loaded: bool) -> list[int]:
-    """Return mapping positions whose transformed target patch contains a non-zero ID."""
+def _foreground_patch_indices(
+    dataset: DatasetIter,
+    mask_group: str,
+    keep_loaded: bool,
+    tumor_label: int = 132,
+) -> tuple[list[int], list[int]]:
+    """Return general foreground and tumor-bearing mapping positions."""
 
     if mask_group not in dataset.data:
         available = ", ".join(sorted(dataset.data))
@@ -540,18 +594,22 @@ def _foreground_patch_indices(dataset: DatasetIter, mask_group: str, keep_loaded
             loaded_here.append(manager)
 
     foreground: list[int] = []
+    tumor: list[int] = []
     try:
         for mapping_index, (case_index, augmentation_index, patch_index) in enumerate(dataset.mapping):
             manager = managers[case_index]
             tensor = manager._get_tensor(augmentation_index)
             spatial_slices = manager.patch.get_patch_slices(augmentation_index)[patch_index]
-            if torch.any(tensor[(slice(None), *spatial_slices)] != 0):
+            patch = tensor[(slice(None), *spatial_slices)]
+            if torch.any(patch != 0):
                 foreground.append(mapping_index)
+            if torch.any(patch == tumor_label):
+                tumor.append(mapping_index)
     finally:
         if not keep_loaded:
             for manager in loaded_here:
                 manager.unload()
-    return foreground
+    return foreground, tumor
 
 
 @config("Dataset")
@@ -631,11 +689,12 @@ class ForegroundSamplingDataTrain(KonfAIDataTrain):
 
         for rank, loaders in enumerate(data_loaders):
             train_loader = loaders[0]
-            foreground = _foreground_patch_indices(
+            foreground, tumor = _foreground_patch_indices(
                 train_loader.dataset,
                 settings.mask_group,
                 keep_loaded=self.use_cache,
-            ) if settings is not None and settings.enabled else []
+                tumor_label=settings.tumor_label,
+            ) if settings is not None and settings.enabled else ([], [])
             if balanced is not None and balanced.enabled:
                 if world_size != 1 or (self.banked_streaming is not None and self.banked_streaming.enabled):
                     raise ValueError("Modality-balanced coarse sampling currently requires one GPU and no banking")
@@ -672,6 +731,8 @@ class ForegroundSamplingDataTrain(KonfAIDataTrain):
                     preload_next_bank=banked.preload_next_bank,
                     seed=banked.seed + rank,
                     preload_workers=banked.preload_workers,
+                    tumor_indices=tumor,
+                    tumor_probability=settings.tumor_probability,
                 )
                 print(
                     f"[IMPACTSeg] v1-style patient-bank streaming rank {rank}: "
@@ -688,6 +749,8 @@ class ForegroundSamplingDataTrain(KonfAIDataTrain):
                     foreground,
                     settings.foreground_probability,
                     train_loader.dataset.read_order,
+                    tumor_indices=tumor,
+                    tumor_probability=settings.tumor_probability,
                 ),
                 batch_size=self.batch_size,
                 **self.dataLoader_args,
